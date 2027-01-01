@@ -9,12 +9,14 @@ type = "plugin"
 entry = "plugin.plugins.bilibili_music:BilibiliMusicPlugin"
 
 [plugin.author]
-name = "N.E.K.O User"
+name = "liang-2008"
 
 [plugin.sdk]
 recommended = ">=0.1.0,<0.2.0"
 supported = ">=0.1.0,<0.3.0"
 
-[plugin_runtime]
-enabled = true
-auto_start = false
+[permissions.require]
+"plugin_sdk.main_agent.messages:push" = { reason = "把解析好的歌曲交给 N.E.K.O 播放器播放" }
+"system.network:connect" = { reason = "搜索 B 站并下载歌曲音频", hosts = ["api.bilibili.com", "www.bilibili.com", "*.bilivideo.com", "*.bilivideo.cn"] }
+"system.process:spawn" = { reason = "当 yt-dlp 的 Python 接口不可用时，启动 yt-dlp 命令行解析音频" }
+"system.env:read" = { reason = "读取 N.E.K.O 的本地插件端口，以拼出音频播放地址" }

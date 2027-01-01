@@ -1,0 +1,12 @@
+[project]
+name = "bilibili_music"
+version = "1.0.0"
+description = "Play songs from Bilibili in N.E.K.O."
+requires-python = ">=3.11"
+dependencies = [
+    "requests==2.34.2",
+    "yt-dlp==2026.10.26",
+]
+
+[tool.neko.build]
+exclude_dirs = ["static/audio"]

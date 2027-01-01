@@ -9,12 +9,12 @@
    ``music_play_url``，让前端播放本地音频。
 
 说明：
-- N.E.K.O 若是 PyInstaller / Nuitka 冻结应用，没有独立 python.exe；
-  本插件会把 requests / yt-dlp 装进自己的 ``_vendor``，并用 sys.path
-  优先加载，不依赖主程序的 Python 环境。
 - B 站音频 CDN 会校验 Referer，且部分音频域名（bilivideo.cn）不在
   N.E.K.O 代理白名单里。因此这里先把音频下载到插件自己的 static，
   再交给前端播放；这样不依赖 B 站直链、也不依赖代理白名单。
+- Python 依赖（requests、yt-dlp）由插件自己的 ``pyproject.toml``
+  声明，并由 N.E.K.O 的插件工具同步到 ``vendor/``；插件不再在运行时
+  自行 pip 安装依赖。
 """
 
 from __future__ import annotations
@@ -37,60 +37,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-
-# ---------------------------------------------------------------------------
-# 依赖注入：让插件优先从自己的目录加载第三方库
-# ---------------------------------------------------------------------------
-#
-# N.E.K.O 可能是 PyInstaller / Nuitka 打包的冻结应用，没有独立 python.exe，
-# 不能直接对主程序 pip install。这里把插件目录和 _vendor 目录加入 sys.path：
-#   - 插件目录：放 bootstrap_deps.py 等自己的模块；
-#   - _vendor：放 pip --target 安装的 requests / yt-dlp 及其依赖。
-#
-# _vendor 插到 sys.path 最前面，确保同名库优先用插件自带的版本，
-# 而不是依赖冻结应用里是否有、或是什么版本。
-_PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
-_VENDOR_DIR = os.path.join(_PLUGIN_DIR, "_vendor")
-
-if _PLUGIN_DIR not in sys.path:
-    sys.path.append(_PLUGIN_DIR)
-if _VENDOR_DIR not in sys.path:
-    sys.path.insert(0, _VENDOR_DIR)
-
-# 这个模块本身只用标准库，不会在缺 requests 时 import 失败。
-try:
-    try:
-        from .bootstrap_deps import (
-            dependencies_present as _dependencies_present,
-            ensure_dependencies as _ensure_dependencies,
-        )
-    except (ImportError, ValueError):
-        # 插件也可能被当成普通目录加载，此时没有包上下文，退回绝对导入。
-        from bootstrap_deps import (
-            dependencies_present as _dependencies_present,
-            ensure_dependencies as _ensure_dependencies,
-        )
-except Exception as _bootstrap_exc:  # pragma: no cover - 只在文件损坏时发生
-    _ensure_dependencies = None
-    _dependencies_present = None
-    _BOOTSTRAP_IMPORT_ERROR = _bootstrap_exc
-else:
-    _BOOTSTRAP_IMPORT_ERROR = None
-
-# 加载阶段绝对不要 import requests / yt_dlp：它们可能让插件进程错过
-# 宿主约 1 秒的启动就绪时限，表现为 start_plugin failed 且没有任何日志。
-# 这里只查包是否存在；真正导入和安装放在第一次点歌时。
-if _dependencies_present is not None:
-    try:
-        _DEP_STATUS = _dependencies_present()
-    except Exception as _dep_exc:  # pragma: no cover
-        _DEP_STATUS = {"ok": False, "message": str(_dep_exc)}
-else:
-    _DEP_STATUS = {
-        "ok": False,
-        "message": f"无法导入 bootstrap_deps: {_BOOTSTRAP_IMPORT_ERROR}",
-    }
-
 from plugin.sdk.plugin import (
     Err,
     NekoPluginBase,
@@ -100,7 +46,6 @@ from plugin.sdk.plugin import (
     neko_plugin,
     plugin_entry,
 )
-
 
 # ---------------------------------------------------------------------------
 # 可调整的常量
@@ -309,16 +254,13 @@ def _search_bilibili(query: str, cookie_header: str = "") -> Track:
     if not keyword:
         raise JukeboxError("喵？要听什么歌呀，歌名还没告诉我呢～")
 
-    # 延迟导入：路径注入已经完成，这里会优先命中 _vendor 里的 requests。
-    # 这样即使依赖没装好，插件本身也还能加载，入口可以返回友好提示。
     try:
         import requests
         from requests.adapters import HTTPAdapter
         from urllib3.util.retry import Retry
     except ImportError as exc:
         raise JukeboxError(
-            "喵…点歌依赖还没装好，先运行插件目录里的 "
-            "python bootstrap_deps.py --target-python 3.11 吧。",
+            "喵…点歌依赖还没装好，请重新安装或更新插件。",
             detail=f"requests import failed: {exc}",
         ) from exc
 
@@ -507,8 +449,7 @@ def _extract_with_python(page_url: str, cookie_file: Any) -> AudioStream:
         import yt_dlp  # type: ignore
     except ImportError as exc:
         raise JukeboxError(
-            "喵…没装 yt-dlp，先在 N.E.K.O 的 Python 环境里运行 "
-            "pip install yt-dlp 吧。",
+            "喵…没装 yt-dlp，请重新安装或更新插件。",
             detail=f"yt_dlp import failed: {exc}",
         ) from exc
 
@@ -583,8 +524,7 @@ def _extract_with_cli(page_url: str, cookie_file: Any) -> AudioStream:
         executable = _find_external_ytdlp()
         if not executable:
             raise JukeboxError(
-                "喵…没装 yt-dlp，先在 N.E.K.O 的 Python 环境里运行 "
-                "pip install yt-dlp 吧。",
+                "喵…没装 yt-dlp，请重新安装或更新插件。",
                 detail="yt-dlp executable not found",
             )
         command = [executable]
@@ -662,12 +602,6 @@ class BilibiliMusicPlugin(NekoPluginBase):
         self.logger = getattr(ctx, "logger", logging.getLogger(__name__))
         self._static_dir: Path | None = None
         self._audio_dir: Path | None = None
-        if not _DEP_STATUS.get("ok"):
-            self.logger.warning(
-                "B站点歌依赖尚未就绪，首次点歌时会尝试安装到 %s：%s",
-                _VENDOR_DIR,
-                _DEP_STATUS.get("message"),
-            )
 
     # -- 目标角色解析 ------------------------------------------------------
 
@@ -736,8 +670,7 @@ class BilibiliMusicPlugin(NekoPluginBase):
 
         if not errors:
             raise JukeboxError(
-                "喵…没装 yt-dlp，先在 N.E.K.O 的 Python 环境里运行 "
-                "pip install yt-dlp 吧。",
+                "喵…没装 yt-dlp，请重新安装或更新插件。",
                 detail="yt-dlp unavailable",
             )
 
@@ -768,15 +701,6 @@ class BilibiliMusicPlugin(NekoPluginBase):
             env_port = int(os.getenv("NEKO_USER_PLUGIN_SERVER_PORT", "").strip())
             if 1 <= env_port <= 65535:
                 return f"http://127.0.0.1:{env_port}"
-        except Exception:
-            pass
-
-        try:
-            from config import USER_PLUGIN_SERVER_PORT
-
-            port = int(USER_PLUGIN_SERVER_PORT)
-            if 1 <= port <= 65535:
-                return f"http://127.0.0.1:{port}"
         except Exception:
             pass
 
@@ -839,7 +763,7 @@ class BilibiliMusicPlugin(NekoPluginBase):
             import requests
         except ImportError as exc:
             raise JukeboxError(
-                "喵…点歌依赖还没装好，先运行 bootstrap_deps.py 吧。",
+                "喵…点歌依赖还没装好，请重新安装或更新插件。",
                 detail=f"requests import failed: {exc}",
             ) from exc
 
@@ -1027,30 +951,6 @@ class BilibiliMusicPlugin(NekoPluginBase):
         if not target_lanlan:
             return Err(SdkError(
                 "FAILED_PRECONDITION: 不知道这首歌唱给谁听喵…请在聊天里点歌。"
-            ))
-
-        # 首次点歌前检查依赖；缺了就在 _vendor 里自动 pip install。
-        # 安装可能耗时，放到线程池，避免卡住事件循环。
-        if _ensure_dependencies is None:
-            return Err(SdkError(
-                "喵…依赖引导模块加载失败，请检查插件目录里的 "
-                "bootstrap_deps.py 是否完整。"
-            ))
-
-        try:
-            dep_status = await asyncio.to_thread(_ensure_dependencies, True)
-        except Exception as exc:
-            self.logger.exception("依赖检查/安装失败: %s", exc)
-            return Err(SdkError(
-                "喵…点歌依赖安装失败了，请到插件目录运行："
-                "python bootstrap_deps.py --target-python 3.11"
-            ))
-
-        if not dep_status.get("ok"):
-            self.logger.warning("依赖未就绪: %s", dep_status.get("message"))
-            return Err(SdkError(
-                "喵…点歌依赖还没准备好，请到插件目录运行："
-                "python bootstrap_deps.py --target-python 3.11"
             ))
 
         try:
